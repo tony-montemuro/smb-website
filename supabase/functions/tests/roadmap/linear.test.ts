@@ -6,9 +6,15 @@ import {
   isRemoval,
   isWithinReplayWindow,
   parseWebhookPayload,
+  planReconcile,
+  readIssueData,
   verifySignature,
 } from "../../roadmap/linear.ts";
-import type { WebhookPayload } from "../../roadmap/types.ts";
+import type {
+  RoadmapIssue,
+  RoadmapRow,
+  WebhookPayload,
+} from "../../roadmap/types.ts";
 
 /* ===== CONSTANTS ===== */
 
@@ -33,6 +39,31 @@ const DELIVERY = {
     labelIds: [PUBLIC_LABEL_ID],
     labels: [{ id: PUBLIC_LABEL_ID, name: "Public" }],
   },
+};
+
+// the issue of that delivery as the roadmap should hold it, and the row which already does. the timestamps of the row are spelled
+// the way postgres spells them, which is not the way linear does
+const ISSUE: RoadmapIssue = {
+  p_linear_id: DELIVERY.data.id,
+  p_identifier: "SMB-23",
+  p_title: "Linear Webhook Ingestion",
+  p_state_name: "In Progress",
+  p_state_type: "started",
+  p_project_name: "Streamline User Requests",
+  p_created_at: "2026-08-14T23:18:25.601Z",
+  p_updated_at: "2026-08-16T21:57:25.360Z",
+  p_completed_at: null,
+};
+const ROW: RoadmapRow = {
+  linear_id: ISSUE.p_linear_id,
+  identifier: ISSUE.p_identifier,
+  title: ISSUE.p_title,
+  state_name: ISSUE.p_state_name,
+  state_type: ISSUE.p_state_type,
+  project_name: ISSUE.p_project_name,
+  created_at: "2026-08-14T23:18:25.601+00:00",
+  updated_at: "2026-08-16T21:57:25.36+00:00",
+  completed_at: null,
 };
 
 // how long a delivery stays acceptable, in milliseconds
@@ -411,6 +442,71 @@ describe("buildRoadmapIssue", () => {
         ),
         null,
       );
+    }
+  });
+});
+
+describe("readIssueData", () => {
+  // NOTE: the graphql api is not asked for labels, since the query already filters on the public one
+  it("reads an issue the graphql api answered with", () => {
+    const { labels: _labels, labelIds: _labelIds, ...node } = DELIVERY.data;
+
+    assertEquals(
+      buildRoadmapIssue(readIssueData(node)),
+      buildRoadmapIssue(payloadOf(DELIVERY).data),
+    );
+  });
+
+  it("reads nothing off a value which is not an issue", () => {
+    assertEquals(buildRoadmapIssue(readIssueData(null)), null);
+    assertEquals(buildRoadmapIssue(readIssueData("issue")), null);
+  });
+});
+
+describe("planReconcile", () => {
+  it("changes nothing when the roadmap already agrees", () => {
+    assertEquals(planReconcile([ROW], [ISSUE]), {
+      added: [],
+      updated: [],
+      removed: [],
+    });
+  });
+
+  it("adds every issue to an empty roadmap", () => {
+    assertEquals(planReconcile([], [ISSUE]), {
+      added: [ISSUE],
+      updated: [],
+      removed: [],
+    });
+  });
+
+  it("removes a row whose issue is no longer public", () => {
+    assertEquals(planReconcile([ROW], []), {
+      added: [],
+      updated: [],
+      removed: [ROW],
+    });
+  });
+
+  // NOTE: the timestamp of each case is left alone, which is the drift a rename of a project or a status leaves behind
+  it("updates a row which differs in any column", () => {
+    const changes: Partial<RoadmapRow>[] = [
+      { identifier: "SMB-1" },
+      { title: "Something Else" },
+      { state_name: "Doing" },
+      { state_type: "completed" },
+      { project_name: null },
+      { created_at: "2026-08-14T23:18:25.602+00:00" },
+      { updated_at: "2026-08-15T00:00:00+00:00" },
+      { completed_at: "2026-08-16T21:57:25.36+00:00" },
+    ];
+
+    for (const change of changes) {
+      assertEquals(planReconcile([{ ...ROW, ...change }], [ISSUE]), {
+        added: [],
+        updated: [ISSUE],
+        removed: [],
+      });
     }
   });
 });

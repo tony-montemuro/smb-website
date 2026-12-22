@@ -1,5 +1,11 @@
 /* ===== IMPORTS ===== */
-import type { IssueData, RoadmapIssue, WebhookPayload } from "./types.ts";
+import type {
+  IssueData,
+  ReconcilePlan,
+  RoadmapIssue,
+  RoadmapRow,
+  WebhookPayload,
+} from "./types.ts";
 
 /* ===== FUNCTIONS ===== */
 
@@ -36,7 +42,39 @@ const readString = (source: unknown, key: string): string | null => {
   return typeof value[key] === "string" ? value[key] : null;
 };
 
-// FUNCTION 3: verifySignature - function that decides whether a delivery was signed with the secret of our webhook
+// FUNCTION 3: readIssueData - function that normalizes an issue out of the json linear describes it with
+// PRECONDITIONS (1 parameter):
+// 1.) source: the issue, as either a webhook delivery or the graphql api presents it
+// POSTCONDITIONS (1 possible outcome):
+// the issue is returned, where each field which is missing, or is of an unexpected type, is null
+// NOTE: both ways an issue can arrive are read here, so the ingest and the reconcile cannot disagree about what a row should say
+export const readIssueData = (source: unknown): IssueData => {
+  const resource = (source ?? {}) as Record<string, unknown>;
+
+  // the gate is read off the labels of the payload, so a payload which carries none at all is an issue with no labels, which is
+  // an issue that is not public
+  const labelIds = Array.isArray(resource.labels)
+    ? resource.labels
+      .map((label) => readString(label, "id"))
+      .filter((labelId): labelId is string => labelId !== null)
+    : [];
+
+  return {
+    id: readString(resource, "id"),
+    identifier: readString(resource, "identifier"),
+    title: readString(resource, "title"),
+    stateName: readString(resource.state, "name"),
+    stateType: readString(resource.state, "type"),
+    projectName: readString(resource.project, "name"),
+    createdAt: readString(resource, "createdAt"),
+    updatedAt: readString(resource, "updatedAt"),
+    completedAt: readString(resource, "completedAt"),
+    archivedAt: readString(resource, "archivedAt"),
+    labelIds,
+  };
+};
+
+// FUNCTION 4: verifySignature - function that decides whether a delivery was signed with the secret of our webhook
 // PRECONDITIONS (3 parameters):
 // 1.) rawBody: the body of the request, exactly as it arrived. a re-stringified parse will not reproduce the signed bytes
 // 2.) signature: the `Linear-Signature` header, a hex encoded HMAC-SHA256 over that body, or null when the header is absent
@@ -76,7 +114,7 @@ export const verifySignature = async (
   );
 };
 
-// FUNCTION 4: parseWebhookPayload - function that normalizes a delivery out of the json it arrived as
+// FUNCTION 5: parseWebhookPayload - function that normalizes a delivery out of the json it arrived as
 // PRECONDITIONS (1 parameter):
 // 1.) body: the parsed json body of the request
 // POSTCONDITIONS (2 possible outcomes):
@@ -99,34 +137,10 @@ export const parseWebhookPayload = (body: unknown): WebhookPayload | null => {
     return null;
   }
 
-  const resource = (data ?? {}) as Record<string, unknown>;
-
-  // the gate is read off the labels of the payload, so a payload which carries none at all is an issue with no labels, which is
-  // an issue that is not public
-  const labelIds = Array.isArray(resource.labels)
-    ? resource.labels
-      .map((label) => readString(label, "id"))
-      .filter((labelId): labelId is string => labelId !== null)
-    : [];
-
-  const issue: IssueData = {
-    id: readString(resource, "id"),
-    identifier: readString(resource, "identifier"),
-    title: readString(resource, "title"),
-    stateName: readString(resource.state, "name"),
-    stateType: readString(resource.state, "type"),
-    projectName: readString(resource.project, "name"),
-    createdAt: readString(resource, "createdAt"),
-    updatedAt: readString(resource, "updatedAt"),
-    completedAt: readString(resource, "completedAt"),
-    archivedAt: readString(resource, "archivedAt"),
-    labelIds,
-  };
-
-  return { action, type, webhookTimestamp, data: issue };
+  return { action, type, webhookTimestamp, data: readIssueData(data) };
 };
 
-// FUNCTION 5: isWithinReplayWindow - function that decides whether a delivery is recent enough to act on
+// FUNCTION 6: isWithinReplayWindow - function that decides whether a delivery is recent enough to act on
 // PRECONDITIONS (2 parameters):
 // 1.) webhookTimestamp: when linear says it sent the delivery, in epoch milliseconds
 // 2.) now: the current time, in epoch milliseconds
@@ -143,7 +157,7 @@ export const isWithinReplayWindow = (
   return now - webhookTimestamp <= REPLAY_WINDOW;
 };
 
-// FUNCTION 6: isRemoval - function that decides whether a delivery takes an issue off the roadmap
+// FUNCTION 7: isRemoval - function that decides whether a delivery takes an issue off the roadmap
 // PRECONDITIONS (2 parameters):
 // 1.) payload: the delivery, already normalized
 // 2.) publicLabelId: the id of the label which opts an issue into the roadmap
@@ -161,7 +175,7 @@ export const isRemoval = (
     !payload.data.labelIds.includes(publicLabelId);
 };
 
-// FUNCTION 7: clip - function that cuts a value down to the width of the column which holds it
+// FUNCTION 8: clip - function that cuts a value down to the width of the column which holds it
 // PRECONDITIONS (2 parameters):
 // 1.) value: the value to clip, or null when the column is nullable and the payload carried nothing
 // 2.) width: the width of the column, in characters
@@ -178,7 +192,7 @@ const clip = <T extends string | null>(value: T, width: number): T => {
   return Array.from(value).slice(0, width).join("") as T;
 };
 
-// FUNCTION 8: buildRoadmapIssue - function that generates the arguments of `sync_roadmap_issue` from a delivery
+// FUNCTION 9: buildRoadmapIssue - function that generates the arguments of `sync_roadmap_issue` from a delivery
 // PRECONDITIONS (1 parameter):
 // 1.) data: the issue the delivery carries, already normalized
 // POSTCONDITIONS (2 possible outcomes):
@@ -208,6 +222,60 @@ export const buildRoadmapIssue = (data: IssueData): RoadmapIssue | null => {
     p_created_at: createdAt,
     p_updated_at: updatedAt,
     p_completed_at: data.completedAt,
+  };
+};
+
+// FUNCTION 10: toInstant - function that reads a timestamp as a point in time
+// PRECONDITIONS (1 parameter):
+// 1.) timestamp: the timestamp, or null when the issue does not have one
+// POSTCONDITIONS (2 possible outcomes):
+// if the timestamp is null, null is returned
+// otherwise, the timestamp is returned in epoch milliseconds
+// NOTE: linear and postgres spell the same instant differently, so two timestamps are never compared as strings
+const toInstant = (timestamp: string | null): number | null => {
+  return timestamp === null ? null : Date.parse(timestamp);
+};
+
+// FUNCTION 11: isDrifted - function that decides whether a row disagrees with the issue it mirrors
+// PRECONDITIONS (2 parameters):
+// 1.) row: the row the roadmap holds
+// 2.) issue: the same issue, as linear describes it now, already clipped to the columns which hold it
+// POSTCONDITIONS (2 possible outcomes):
+// if any column differs, true is returned
+// otherwise, false is returned
+const isDrifted = (row: RoadmapRow, issue: RoadmapIssue): boolean => {
+  return row.identifier !== issue.p_identifier ||
+    row.title !== issue.p_title ||
+    row.state_name !== issue.p_state_name ||
+    row.state_type !== issue.p_state_type ||
+    row.project_name !== issue.p_project_name ||
+    toInstant(row.created_at) !== toInstant(issue.p_created_at) ||
+    toInstant(row.updated_at) !== toInstant(issue.p_updated_at) ||
+    toInstant(row.completed_at) !== toInstant(issue.p_completed_at);
+};
+
+// FUNCTION 12: planReconcile - function that decides what it takes to make the roadmap agree with linear
+// PRECONDITIONS (2 parameters):
+// 1.) rows: every row of the roadmap, read before the issues were
+// 2.) issues: every public issue of the tracker
+// POSTCONDITIONS (1 possible outcome):
+// the plan is returned, which is empty when the two already agree
+// NOTE: only a row which was read before the issues can be removed. a row the webhook adds while the issues are being read is
+// missing from both lists, so it is left alone, rather than mistaken for an issue which stopped being public
+export const planReconcile = (
+  rows: RoadmapRow[],
+  issues: RoadmapIssue[],
+): ReconcilePlan => {
+  const rowsById = new Map(rows.map((row) => [row.linear_id, row]));
+  const publicIds = new Set(issues.map((issue) => issue.p_linear_id));
+
+  return {
+    added: issues.filter((issue) => !rowsById.has(issue.p_linear_id)),
+    updated: issues.filter((issue) => {
+      const row = rowsById.get(issue.p_linear_id);
+      return row !== undefined && isDrifted(row, issue);
+    }),
+    removed: rows.filter((row) => !publicIds.has(row.linear_id)),
   };
 };
 

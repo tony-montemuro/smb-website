@@ -1,5 +1,5 @@
 /* ===== IMPORTS ===== */
-import type { Client, RoadmapIssue } from "./types.ts";
+import type { Client, RoadmapIssue, RoadmapRow } from "./types.ts";
 
 /* ===== FUNCTIONS ===== */
 
@@ -43,5 +43,44 @@ export const removeRoadmapIssue = async (
   // error handling
   if (error) {
     throw error;
+  }
+};
+
+// FUNCTION 3: getRoadmapRows - function that grabs every row of the roadmap
+// PRECONDITIONS (1 parameter):
+// 1.) client: the supabase client which the query runs through
+// POSTCONDITIONS (2 possible outcomes):
+// if every query is successful, the rows are returned
+// otherwise, this function throws an error, which should be handled by the caller function
+// NOTE: the api caps the rows of a single response, so the table is read a page at a time. each page starts after the last id of
+// the one before it, rather than at an offset, since a row deleted partway through would shift every offset past it. the read
+// ends on an empty page, rather than on a short one, so it does not depend on what the cap is
+export const getRoadmapRows = async (client: Client): Promise<RoadmapRow[]> => {
+  const rows: RoadmapRow[] = [];
+
+  while (true) {
+    let query = client
+      .from("roadmap_issue")
+      .select(
+        "linear_id, identifier, title, state_name, state_type, project_name, created_at, updated_at, completed_at",
+      )
+      .order("linear_id");
+
+    const last = rows.at(-1);
+    if (last) {
+      query = query.gt("linear_id", last.linear_id);
+    }
+
+    const { data: page, error } = await query;
+
+    // error handling
+    if (error) {
+      throw error;
+    }
+
+    if (page.length === 0) {
+      return rows;
+    }
+    rows.push(...page);
   }
 };
